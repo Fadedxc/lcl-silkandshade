@@ -5,6 +5,7 @@ using UnityEngine.Rendering;
 
 public sealed class StockingPatch : IDisposable
 {
+    const float SkinGap = .00048f;
     const float Step = 1f / 120f;
     struct Node
     {
@@ -615,7 +616,7 @@ public sealed class StockingPatch : IDisposable
         {
             ref Node n = ref nodes[i];
             // The tiny anti-z-fighting pad is not physical separation.
-            Vector3 delta = n.position - n.rest - n.normal * .00048f;
+            Vector3 delta = n.position - n.rest - n.normal * SkinGap;
             transferDeltas[i] = delta;
             maxSquared = Mathf.Max(maxSquared, delta.sqrMagnitude);
         }
@@ -903,6 +904,28 @@ public sealed class StockingPatch : IDisposable
         }
     }
 
+    // The spring constraint precedes wrinkle generation and smoothing. Sliding
+    // along an authored normal's tangent can still cut into the real surface.
+    // Correct the final mesh only: don't feed this clearance into spring energy,
+    // the tear threshold or the next frame's hand displacement.
+    static void ResolveContact(ref Node n)
+    {
+        float areaSq = n.restNormal.sqrMagnitude;
+        if (areaSq < 1e-20f) return;
+        Vector3 normal = n.restNormal / Mathf.Sqrt(areaSq);
+        if (Vector3.Dot(normal, n.normal) < 0) normal = -normal;
+        Vector3 motion = n.position - n.rest - n.normal * SkinGap;
+        float height = Vector3.Dot(motion, normal);
+        // A small allowance for local curvature grows with tangential travel.
+        // It vanishes at rest and never inflates already lifted fabric.
+        const float slope = .08f;
+        float lateralSq = motion.sqrMagnitude - height * height;
+        if (height >= 0 && height * height >= slope * slope * lateralSq) return;
+        float clearance = Mathf.Min(.002f, slope * Mathf.Sqrt(Mathf.Max(0, lateralSq)));
+        if (height < clearance)
+            n.position += normal * (clearance - height);
+    }
+
     // Adjacent triangles share welded nodes. Accumulate the area-weighted normal
     // directly, avoiding six position lookups and temporary vector sums.
     static float Accumulate(in Vector3 a, in Vector3 b, in Vector3 c, ref Vector3 na, ref Vector3 nb, ref Vector3 nc)
@@ -992,7 +1015,7 @@ public sealed class StockingPatch : IDisposable
             n.neighbourWeight = 0;
             if (n.influence <= 0)
             {
-                n.position = n.rest + n.normal * .00048f;
+                n.position = n.rest + n.normal * SkinGap;
                 continue;
             }
 
@@ -1009,7 +1032,7 @@ public sealed class StockingPatch : IDisposable
             // Share the actual fold phase with the shader. Courses crowd
             // together in a trough and open up at the crest.
             n.crease = (1 - 2 * ridges) * gathered * (.55f + .45f * slack);
-            n.position = n.rest + n.offset + n.normal * (.00048f + fold);
+            n.position = n.rest + n.offset + n.normal * (SkinGap + fold);
         }
 
         // Smooth displacement only, so uneven triangle sizes do not flatten the leg.
@@ -1035,13 +1058,27 @@ public sealed class StockingPatch : IDisposable
             b.neighbourWeight += weight;
         }
 
+        // Reuse the area normals needed for shading to measure contact against
+        // the posed triangles, independent of the artist's smoothed normals.
+        for (int i = 0; i < triangles.Count; i += 3)
+        {
+            int a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
+            ref Node na = ref nodes[nodeForVertex[a]];
+            ref Node nb = ref nodes[nodeForVertex[b]];
+            ref Node nc = ref nodes[nodeForVertex[c]];
+            float restArea = Accumulate(na.rest, nb.rest, nc.rest, ref na.restNormal, ref nb.restNormal, ref nc.restNormal);
+            na.restArea += restArea;
+            nb.restArea += restArea;
+            nc.restArea += restArea;
+        }
+
         for (int i = 0; i < count; i++)
         {
             ref Node n = ref nodes[i];
             if (n.neighbourWeight > 0)
                 n.position += n.neighbourOffset * (.46f * n.contact * (1 - n.grip) / n.neighbourWeight);
+            if (n.influence > 0) ResolveContact(ref n);
         }
-
 
         // Return the geometry before releasing its source coverage. This also
         // closes a residual contact constraint without flashing the old motif.
@@ -1051,7 +1088,7 @@ public sealed class StockingPatch : IDisposable
             for (int i = 0; i < count; i++)
             {
                 ref Node n = ref nodes[i];
-                Vector3 rest = n.rest + n.normal * .00048f;
+                Vector3 rest = n.rest + n.normal * SkinGap;
                 n.position = rest + (n.position - rest) * returning;
             }
         }
@@ -1064,13 +1101,9 @@ public sealed class StockingPatch : IDisposable
             ref Node nb = ref nodes[nodeForVertex[b]];
             ref Node nc = ref nodes[nodeForVertex[c]];
             float area = Accumulate(na.position, nb.position, nc.position, ref na.renderNormal, ref nb.renderNormal, ref nc.renderNormal);
-            float restArea = Accumulate(na.rest, nb.rest, nc.rest, ref na.restNormal, ref nb.restNormal, ref nc.restNormal);
             na.area += area;
             nb.area += area;
             nc.area += area;
-            na.restArea += restArea;
-            nb.restArea += restArea;
-            nc.restArea += restArea;
         }
 
         float total = 0;
